@@ -1,0 +1,148 @@
+workflows:
+  build-auralis-ipa:
+    name: Build Unsigned Auralis IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Prepare Project & Detect iOS Scheme
+        script: |
+          set -euo pipefail
+          if [ -f "project.yml" ]; then
+            echo "Found project.yml — installing xcodegen and generating project..."
+            brew install xcodegen
+            xcodegen generate
+          fi
+
+          PROJ=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+          if [ -z "$PROJ" ]; then
+            echo "ERROR: No .xcodeproj found!"
+            ls -la
+            exit 1
+          fi
+          echo "Using project: $PROJ"
+          xcodebuild -project "$PROJ" -list
+      - name: Build Debug iOS App, Ad-Hoc Sign Entitlements & Package IPA
+        script: |
+          set -euo pipefail
+          PROJ=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+
+          xcodebuild -project "$PROJ" -list -json > /tmp/schemes.json
+          SCHEME=$(python3 - << 'PYEOF'
+          import json
+          data = json.load(open("/tmp/schemes.json"))
+          schemes = data.get("project", {}).get("schemes", [])
+          if "Auralis" in schemes:
+              print("Auralis")
+          else:
+              for s in schemes:
+                  low = s.lower()
+                  if not any(x in low for x in ("mac", "watch", "widget", "test", "tv")):
+                      print(s)
+                      break
+              else:
+                  print(schemes[0] if schemes else "Auralis")
+          PYEOF
+          )
+          echo "Building project=$PROJ scheme=$SCHEME"
+
+          xcodebuild -project "$PROJ" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/build" \
+            -jobs 4 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            SWIFT_OPTIMIZATION_LEVEL=-Onone \
+            SWIFT_COMPILATION_MODE=singlefile \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            ENABLE_DEBUG_DYLIB=NO \
+            build
+
+          APP_PATH=$(find "$CM_BUILD_DIR/build/Build/Products/Debug-iphoneos" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: .app bundle not found!"
+            find "$CM_BUILD_DIR/build/Build/Products" -maxdepth 3
+            exit 1
+          fi
+          echo "Found app bundle: $APP_PATH"
+
+          # Enable iOS Files visibility + strip Watch/PlugIns not needed in iDroid
+          plutil -replace UIFileSharingEnabled -bool YES "$APP_PATH/Info.plist"
+          plutil -replace LSSupportsOpeningDocumentsInPlace -bool YES "$APP_PATH/Info.plist"
+          rm -rf "$APP_PATH/Watch" "$APP_PATH/PlugIns"
+
+          ENT_REL=$(xcodebuild -project "$PROJ" -scheme "$SCHEME" -configuration Debug -showBuildSettings 2>/dev/null | awk -F ' = ' '!found && /CODE_SIGN_ENTITLEMENTS = / {print $2; found=1}' || true)
+          echo "Detected CODE_SIGN_ENTITLEMENTS: ${ENT_REL:-<none>}"
+
+          APP_PATH="$APP_PATH" ENT_REL="${ENT_REL:-}" python3 - << 'PYEOF'
+          import os, plistlib, glob
+
+          app_path = os.environ["APP_PATH"]
+          ent_rel = os.environ.get("ENT_REL", "").strip()
+
+          with open(os.path.join(app_path, "Info.plist"), "rb") as f:
+              info = plistlib.load(f)
+          bundle_id = info.get("CFBundleIdentifier", "com.auralis.app")
+          print("Bundle ID:", bundle_id)
+
+          ent = {}
+          candidates = []
+          if ent_rel and os.path.isfile(ent_rel):
+              candidates.append(ent_rel)
+          for p in sorted(glob.glob("**/*.entitlements", recursive=True)):
+              low = p.lower()
+              if any(x in low for x in ("mac", "watch", "widget", "extension", "share", "intent", "test")):
+                  continue
+              if p not in candidates:
+                  candidates.append(p)
+
+          if candidates:
+              print("Loading base entitlements from:", candidates[0])
+              with open(candidates[0], "rb") as f:
+                  ent = plistlib.load(f)
+
+          def expand_macros(val):
+              if isinstance(val, str):
+                  val = val.replace("$(PRODUCT_BUNDLE_IDENTIFIER)", bundle_id)
+                  val = val.replace("$(CFBundleIdentifier)", bundle_id)
+                  val = val.replace("$(AppIdentifierPrefix)", "")
+                  val = val.replace("$(TeamIdentifierPrefix)", "")
+                  return val
+              if isinstance(val, list):
+                  return [expand_macros(v) for v in val]
+              if isinstance(val, dict):
+                  return {k: expand_macros(v) for k, v in val.items()}
+              return val
+
+          ent = expand_macros(ent)
+          ent.setdefault("get-task-allow", True)
+
+          for bad_key in ("com.apple.developer.team-identifier", "application-identifier"):
+              ent.pop(bad_key, None)
+
+          with open("/tmp/auralis.entitlements", "wb") as f:
+              plistlib.dump(ent, f)
+          print("Final merged entitlements keys:", sorted(ent.keys()))
+          PYEOF
+
+          if [ -d "$APP_PATH/Frameworks" ]; then
+            find "$APP_PATH/Frameworks" -maxdepth 2 \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' fw; do
+              codesign --force --sign - "$fw"
+            done
+          fi
+          codesign --force --sign - --entitlements /tmp/auralis.entitlements "$APP_PATH"
+
+          echo "=== Verified Embedded Entitlements ==="
+          codesign -d --entitlements :- "$APP_PATH" 2>&1 || true
+
+          mkdir -p "$CM_BUILD_DIR/Payload"
+          cp -r "$APP_PATH" "$CM_BUILD_DIR/Payload/"
+          cd "$CM_BUILD_DIR"
+          zip -qry Auralis-unsigned.ipa Payload
+          ls -lh "$CM_BUILD_DIR/Auralis-unsigned.ipa"
+    artifacts:
+      - Auralis-unsigned.ipa
